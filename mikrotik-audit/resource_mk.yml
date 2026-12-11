@@ -1,0 +1,33 @@
+---
+- name: Consultar modelo y versión de RouterOS
+  hosts: mikrotiks
+  gather_facts: false
+  tasks:
+    - name: Ejecutar system resource print
+      community.routeros.command:
+        commands:
+          - /system resource print
+      register: mk_resource
+
+    - name: Extraer modelo y versión de RouterOS
+      ansible.builtin.set_fact:
+        ros_board: >-
+          {{
+            mk_resource.stdout[0]
+            | regex_search('(?m)^\s*board-name:\s*(.+)$', '\1')
+            | default(['unknown'], true)
+            | first
+            | trim
+          }}
+        ros_version: >-
+          {{
+            mk_resource.stdout[0]
+            | regex_search('(?m)^\s*version:\s*(.+)$', '\1')
+            | default(['unknown'], true)
+            | first
+            | trim
+          }}
+
+    - name: Mostrar modelo y versión
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} ({{ ros_board }}) -> RouterOS {{ ros_version }}"
