@@ -1,0 +1,121 @@
+---
+- name: Backup de configuraciones MikroTik (.rsc y .backup)
+  hosts: mikrotiks
+  gather_facts: false
+  vars:
+    backup_base_dir: "{{ playbook_dir }}/backups"
+    backup_date: "{{ '%Y-%m-%d' | strftime }}"
+    backup_dir: "{{ backup_base_dir }}/{{ backup_date }}"
+    backup_dont_encrypt: true
+    backup_cleanup_remote: true
+
+  tasks:
+    - name: Crear directorio local de backups con permisos restringidos
+      ansible.builtin.file:
+        path: "{{ backup_dir }}"
+        state: directory
+        mode: "0700"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Consultar modelo y versión de RouterOS
+      community.routeros.command:
+        commands:
+          - /system resource print
+      register: mk_resource
+
+    - name: Extraer modelo sanitizado, nombre base y versión mayor de RouterOS
+      ansible.builtin.set_fact:
+        mk_model: >-
+          {{
+            (
+              mk_resource.stdout[0]
+              | regex_search('(?m)^\s*board-name:\s*(.+)$', '\1')
+              | default(['unknown'], true)
+              | first
+              | trim
+              | regex_replace('[^A-Za-z0-9._+-]+', '_')
+              | regex_replace('^_+|_+$', '')
+            ) | default('unknown', true)
+          }}
+        ros_major_version: >-
+          {{
+            mk_resource.stdout[0]
+            | regex_search('(?m)^\s*version:\s*(\d+)\.', '\1')
+            | default(['7'], true)
+            | first
+            | int
+          }}
+
+    - name: Definir nombre base del backup
+      ansible.builtin.set_fact:
+        backup_basename: "{{ inventory_hostname }}-{{ backup_date }}-{{ mk_model }}"
+
+    - name: Ejecutar /export (compatible con RouterOS v6 y v7)
+      community.routeros.command:
+        commands:
+          - "{{ '/export show-sensitive terse' if (ros_major_version | int) >= 7 else '/export terse' }}"
+      register: mk_export
+
+    - name: Validar que el export no esté vacío
+      ansible.builtin.assert:
+        that:
+          - mk_export.stdout is defined
+          - mk_export.stdout | length > 0
+          - mk_export.stdout[0] | trim | length > 0
+        fail_msg: "El /export en {{ inventory_hostname }} devolvió una salida vacía."
+        quiet: true
+
+    - name: Guardar backup .rsc localmente
+      ansible.builtin.copy:
+        content: "{{ mk_export.stdout[0] | replace('\r\n', '\n') }}\n"
+        dest: "{{ backup_dir }}/{{ backup_basename }}.rsc"
+        mode: "0600"
+      delegate_to: localhost
+
+    - name: Generar y descargar backup binario (.backup)
+      block:
+        - name: Generar archivo .backup en el MikroTik
+          community.routeros.command:
+            commands:
+              - >-
+                /system backup save name="{{ backup_basename }}"
+                {{ 'dont-encrypt=yes' if backup_dont_encrypt | bool else '' }}
+
+        - name: Descargar archivo .backup por SFTP
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ playbook_dir }}/fetch_mk_file.py"
+              - "{{ ansible_host }}"
+              - "{{ ansible_user }}"
+              - "{{ backup_basename }}.backup"
+              - "{{ backup_dir }}/{{ backup_basename }}.backup"
+          environment:
+            MK_PASSWORD: "{{ ansible_password }}"
+            MK_PORT: "{{ ansible_port | default(22) }}"
+          delegate_to: localhost
+          changed_when: true
+          no_log: true
+
+        - name: Verificar que el archivo .backup local exista y no esté vacío
+          ansible.builtin.stat:
+            path: "{{ backup_dir }}/{{ backup_basename }}.backup"
+          register: local_backup_stat
+          delegate_to: localhost
+
+        - name: Validar tamaño del archivo .backup
+          ansible.builtin.assert:
+            that:
+              - local_backup_stat.stat.exists
+              - local_backup_stat.stat.size > 0
+            fail_msg: "El archivo {{ backup_basename }}.backup no se descargó correctamente."
+            quiet: true
+
+      always:
+        - name: Eliminar archivo .backup temporal del MikroTik
+          community.routeros.command:
+            commands:
+              - '/file remove [find name="{{ backup_basename }}.backup"]'
+          when: backup_cleanup_remote | bool
+          ignore_errors: true
