@@ -1,0 +1,68 @@
+# ============================================================================
+# zabbix_wan_push
+# Envia el estado de rutas por defecto con check-gateway hacia Zabbix
+# (API JSON-RPC history.push). Requiere item "Zabbix trapper" con key
+# mikrotik.wan.routes (Text) en el host cuyo Host name == system identity.
+# Reemplazar todos los valores entre < > y los ejemplos antes de usar.
+# ============================================================================
+{
+# ----------------------------- CONFIGURACION --------------------------------
+# Usar siempre HTTPS (preferentemente dentro de un tunel VPN).
+# Importar la CA del servidor en /certificate para validar el certificado.
+:local zabbixUrl "https://<ZABBIX_HOST>/zabbix/api_jsonrpc.php"
+:local zabbixToken "<ZABBIX_API_TOKEN>"
+:local itemKey "mikrotik.wan.routes"
+# Host tecnico en Zabbix. Vacio = usar /system identity
+:local zbxHost ""
+# IP de chequeo -> nombre de WAN (valores de ejemplo, reemplazar)
+:local wanMap {"192.0.2.1"="WAN 1";"192.0.2.2"="WAN 2";"198.51.100.1"="WAN 3";"198.51.100.2"="WAN 4"}
+# true = loguea payload y respuesta (diagnostico)
+:local debug false
+# ----------------------------------------------------------------------------
+
+:if ([:pick $zabbixUrl 0 8] != "https://") do={
+  :log error "zabbix-wan-push: zabbixUrl debe usar https, envio cancelado"
+  :error "zabbixUrl debe usar https"
+}
+
+:local hostName $zbxHost
+:if ([:len $hostName] = 0) do={ :set hostName [/system identity get name] }
+
+# q = comilla escapada para el JSON embebido en "value"
+:local q "\\\""
+:local items ""
+:local upCount 0
+:local total 0
+
+:foreach checkIp,wanName in=$wanMap do={
+  :local status 0
+  :local found [/ip route find where dst-address=0.0.0.0/0 gateway=$checkIp active=yes disabled=no]
+  :if ([:len $found] > 0) do={ :set status 1; :set upCount ($upCount + 1) }
+  :set total ($total + 1)
+  :if ([:len $items] > 0) do={ :set items ($items . ",") }
+  :set items ($items . "{" . $q . "nexthop" . $q . ":" . $q . $checkIp . $q . "," . $q . "wan" . $q . ":" . $q . $wanName . $q . "," . $q . "status" . $q . ":" . $status . "}")
+}
+
+:local value ("[" . $items . "]")
+:local body ("{\"jsonrpc\":\"2.0\",\"method\":\"history.push\",\"params\":[{\"host\":\"" . $hostName . "\",\"key\":\"" . $itemKey . "\",\"value\":\"" . $value . "\"}],\"id\":1}")
+:local headers ("Content-Type: application/json-rpc,Authorization: Bearer " . $zabbixToken)
+
+:if ($debug) do={ :log info ("zabbix-wan-push: host=" . $hostName . " up=" . $upCount . "/" . $total . " body=" . $body) }
+
+:do {
+  :if ($debug) do={
+    :local res [/tool fetch url=$zabbixUrl check-certificate=yes http-method=post http-header-field=$headers http-data=$body output=user as-value]
+    :log info ("zabbix-wan-push: respuesta: " . ($res->"data"))
+  } else={
+    /tool fetch url=$zabbixUrl check-certificate=yes http-method=post http-header-field=$headers http-data=$body keep-result=no
+  }
+} on-error={
+  :log warning ("zabbix-wan-push: fallo el envio host=" . $hostName)
+}
+}
+
+# ============================================================================
+# Ejecucion periodica (ejemplo):
+# /system scheduler add name=zabbix_wan_push interval=1m start-time=startup \
+#     policy=read,write,policy,test on-event="/system script run zabbix_wan_push"
+# ============================================================================
